@@ -8,6 +8,7 @@
 
 - ล็อกอิน Google (OAuth 2.0, scope `youtube`) — token เก็บฝั่ง server ใน cookie ที่เข้ารหัส AES-256-GCM เท่านั้น
 - หน้าสร้างคีย์: ใส่ Title + เลือกโหมด (ส่วนตัว / ไม่เปิดเผย / สาธารณะ) → ได้ Stream Key + Server URL พร้อมปุ่มคัดลอก
+- **ภาพหน้าปกอัตโนมัติ (สายบอล):** อัปโลโก้ 2 ทีม + ชื่อ → เบราว์เซอร์ composite เป็นภาพ 1280×720 แล้วตั้งเป็นหน้าปกไลฟ์ผ่าน `thumbnails.set` (ทำทีหลังได้จากปุ่ม “หน้าปก” ในหน้าจัดการ)
 - ไลฟ์แบบ **auto-start**: ส่งภาพเข้าคีย์เมื่อไหร่ YouTube ขึ้น "สด" อัตโนมัติ
 - หน้าจัดการ: ดูลิสต์ไลฟ์ทั้งหมด, ดูคีย์, แก้ชื่อ, หยุดไลฟ์ (transition → complete), ลบคีย์ (ลบ broadcast + stream)
 - PWA ติดตั้งลงมือถือได้ (Android: Install App / iOS: Add to Home Screen)
@@ -54,7 +55,8 @@ git push -u origin main
 ## ข้อกำหนดของช่อง YouTube
 
 - ต้อง [ยืนยันเบอร์โทร](https://www.youtube.com/verify) เพื่อเปิดสิทธิ์ไลฟ์สด (และไม่มีประวัติละเมิดกฎใน 90 วัน)
-- Quota มาตรฐาน 10,000 หน่วย/วัน — สร้างคีย์หนึ่งครั้งใช้ ~102 หน่วย (≈ สร้างได้ ~95 ครั้ง/วัน)
+- Quota มาตรฐาน 10,000 หน่วย/วัน — สร้างคีย์หนึ่งครั้งใช้ ~102 หน่วย (≈ สร้างได้ ~95 ครั้ง/วัน) และ **อีก 50 หน่วยเมื่อตั้งภาพหน้าปก** (`thumbnails.set`)
+- หน้าปกตั้งได้หลังไลฟ์เริ่มจริงเท่านั้น ถ้า YouTube ยังไม่มีวิดีโอสำหรับไลฟ์นั้น ระบบจะตอบว่า “pending” แล้วกดปุ่ม “หน้าปก” ซ้ำได้ (โลโก้+ชื่อที่เลือกไว้ถูกจำไว้ในเซสชัน)
 
 ## โครงสร้างโค้ด
 
@@ -62,10 +64,13 @@ git push -u origin main
 src/lib/env.ts            ตัวแปร env ทั้งหมดที่ฝั่ง server ใช้
 src/lib/session.ts        cookie session เข้ารหัส AES-256-GCM (ไม่ใช้ JWT lib)
 src/lib/oauth.ts          OAuth URL / code exchange / refresh token
-src/lib/youtube.ts        YouTube Data API client + map error เป็นภาษาไทย
+src/lib/youtube.ts        YouTube Data API client + map error เป็นภาษาไทย + upload path
+src/lib/cover.ts          layout 1280×720 + drawCover (pure, ทดสอบได้ไม่ต้องมี browser)
+src/lib/cover-client.ts   ฝั่ง browser: อ่านโลโก้ → composite → JPEG base64
+src/lib/cover-payload.ts  ฝั่ง server: ตรวจ base64/ขนาด/dims ก่อนยิงไป YouTube
 src/lib/api.ts            withSession(): guard ให้ทุก API route
 src/app/api/auth/*        login, callback, logout, me
-src/app/api/streams/*     GET list, POST สร้างคีย์, PATCH แก้ชื่อ, DELETE ลบ, /stop, /key
+src/app/api/streams/*     GET list, POST สร้างคีย์, PATCH แก้ชื่อ, DELETE ลบ, /stop, /key, /thumbnail, /orphans
 src/app/dashboard         หน้าหลัก (สร้างคีย์ + จัดการ) — bottom-nav แบบแอปมือถือ
 src/components/*          UI panels (create / manage / modal / copy)
 public/sw.js              service worker (network-first pages, cache-first assets)

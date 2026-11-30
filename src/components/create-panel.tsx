@@ -2,7 +2,15 @@
 
 import { useState, type FormEvent } from "react";
 import { apiFetch, errorMessage } from "@/lib/client-api";
-import type { PrivacyStatus, StreamKeyInfo } from "@/lib/types";
+import {
+  EMPTY_COVER_DRAFT,
+  hasAnyLogo,
+  rememberCover,
+  type ComposedCover,
+  type CoverDraft,
+} from "@/lib/cover-client";
+import type { CreateStreamResponse, PrivacyStatus } from "@/lib/types";
+import { CoverPicker } from "./cover-picker";
 import { CopyField, Spinner } from "./ui";
 
 const PRIVACY_OPTIONS: { value: PrivacyStatus; label: string; hint: string }[] = [
@@ -19,12 +27,18 @@ type Props = {
 export function CreatePanel({ onGoManage, onError }: Props) {
   const [title, setTitle] = useState("");
   const [privacy, setPrivacy] = useState<PrivacyStatus>("private");
+  const [draft, setDraft] = useState<CoverDraft>(EMPTY_COVER_DRAFT);
+  const [cover, setCover] = useState<ComposedCover | null>(null);
   const [busy, setBusy] = useState(false);
-  const [result, setResult] = useState<StreamKeyInfo | null>(null);
+  const [result, setResult] = useState<
+    (CreateStreamResponse & { coverUrl?: string }) | null
+  >(null);
 
   if (result) {
     return <KeyResult info={result} onBack={() => setResult(null)} onManage={onGoManage} />;
   }
+
+  const wantsCover = hasAnyLogo(draft);
 
   async function submit(e: FormEvent) {
     e.preventDefault();
@@ -32,12 +46,32 @@ export function CreatePanel({ onGoManage, onError }: Props) {
     if (!trimmed || busy) return;
     setBusy(true);
     try {
-      const created = await apiFetch<StreamKeyInfo>("/api/streams", {
+      const created = await apiFetch<CreateStreamResponse>("/api/streams", {
         method: "POST",
-        body: JSON.stringify({ title: trimmed, privacy }),
+        body: JSON.stringify({
+          title: trimmed,
+          privacy,
+          ...(cover ? { cover: { imageBase64: cover.base64, width: cover.width, height: cover.height } } : {}),
+        }),
       });
+      const sentCover = cover;
+      const sentDraft = draft;
       setTitle("");
-      setResult(created);
+      setDraft(EMPTY_COVER_DRAFT);
+      setCover(null);
+      if (
+        sentCover &&
+        created.thumbnail &&
+        !created.thumbnail.set &&
+        created.thumbnail.pending
+      ) {
+        // Kept so the manage screen's “หน้าปก” button is one tap, not a re-pick.
+        rememberCover(created.broadcastId, sentDraft, sentCover);
+      }
+      setResult({
+        ...created,
+        coverUrl: sentCover ? `data:${sentCover.mime};base64,${sentCover.base64}` : undefined,
+      });
     } catch (err) {
       onError(errorMessage(err));
     } finally {
@@ -54,7 +88,10 @@ export function CreatePanel({ onGoManage, onError }: Props) {
         <input
           id="stream-title"
           value={title}
-          onChange={(e) => setTitle(e.target.value)}
+          onChange={(e) => {
+            setTitle(e.target.value);
+            setCover(null); // the composed image is stale the moment the title moves
+          }}
           maxLength={90}
           placeholder="เช่น ไลฟ์ขายของ evening 2 ทุ่ม"
           className="w-full rounded-2xl border border-line bg-panel px-4 py-4 text-base placeholder:text-mut focus:border-hot focus:outline-none"
@@ -83,19 +120,34 @@ export function CreatePanel({ onGoManage, onError }: Props) {
         </div>
       </div>
 
+      <div>
+        <p className="mb-2 text-sm font-semibold">ภาพหน้าปก (โลโก้ 2 ทีม)</p>
+        <CoverPicker
+          title={title}
+          draft={draft}
+          onDraftChange={setDraft}
+          onCoverChange={setCover}
+          onError={onError}
+        />
+      </div>
+
       <button
         type="submit"
-        disabled={busy || !title.trim()}
+        disabled={busy || !title.trim() || (wantsCover && !cover)}
         className="flex w-full items-center justify-center gap-2 rounded-2xl bg-hot px-5 py-4 text-base font-bold text-white disabled:opacity-40"
       >
         {busy ? <Spinner /> : null}
-        {busy ? "กำลังสร้างคีย์…" : "สร้าง Stream Key"}
+        {busy
+          ? "กำลังสร้างคีย์…"
+          : wantsCover
+            ? "สร้างคีย์ + ตั้งหน้าปก"
+            : "สร้าง Stream Key"}
       </button>
 
       <p className="text-xs leading-relaxed text-mut">
         ระบบจะสร้างไลฟ์แบบ auto-start — พอแอปไลฟ์ต่อเข้าคีย์เมื่อไหร่
         YouTube จะขึ้นสถานะ &quot;สด&quot; ให้อัตโนมัติ ไม่ต้องกดปุ่มใดเพิ่ม
-        (ใช้ quota YouTube API 102 หน่วยต่อการสร้าง)
+        (ใช้ quota YouTube API 102 หน่วยต่อการสร้าง + อีก 50 ถ้ามียิงหน้าปก)
       </p>
     </form>
   );
@@ -106,7 +158,7 @@ function KeyResult({
   onBack,
   onManage,
 }: {
-  info: StreamKeyInfo;
+  info: CreateStreamResponse & { coverUrl?: string };
   onBack: () => void;
   onManage: () => void;
 }) {
@@ -117,6 +169,31 @@ function KeyResult({
         <p className="text-sm font-semibold text-ok">สร้างสำเร็จ ✔</p>
         <p className="mt-0.5 text-xs text-mut">“{info.title}”</p>
       </div>
+
+      {info.coverUrl && (
+        // eslint-disable-next-line @next/next/no-img-element
+        <img
+          src={info.coverUrl}
+          alt="ภาพหน้าปกที่ตั้งให้ไลฟ์นี้"
+          className="w-full rounded-2xl border border-line"
+        />
+      )}
+
+      {info.thumbnail?.set && (
+        <p className="rounded-2xl border border-ok/40 bg-ok/10 px-4 py-3 text-xs text-ok">
+          ตั้งภาพหน้าปกเรียบร้อย ✔
+        </p>
+      )}
+      {info.thumbnail && !info.thumbnail.set && info.thumbnail.pending && (
+        <div className="rounded-2xl border border-warn/40 bg-warn/10 px-4 py-3 text-xs leading-relaxed text-warn">
+          {info.thumbnail.message}
+        </div>
+      )}
+      {info.thumbnail && !info.thumbnail.set && !info.thumbnail.pending && (
+        <div className="rounded-2xl border border-hot/40 bg-hot/10 px-4 py-3 text-xs leading-relaxed text-hot">
+          ตั้งหน้าปกไม่สำเร็จ: {info.thumbnail.message}
+        </div>
+      )}
 
       <CopyField label="STREAM KEY (เอาไปวางในช่อง Key)" value={info.streamKey} />
       <CopyField label="SERVER URL (RTMP)" value={serverUrl} />

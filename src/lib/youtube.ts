@@ -8,9 +8,18 @@ import type {
   OrphanStream,
   PrivacyStatus,
   StreamKeyInfo,
+  ThumbnailOutcome,
 } from './types';
+import type { CoverImage } from './cover-payload';
 
-export type { BroadcastSummary, PrivacyStatus, StreamKeyInfo, OrphanStream, BroadcastStats };
+export type {
+  BroadcastSummary,
+  PrivacyStatus,
+  StreamKeyInfo,
+  OrphanStream,
+  BroadcastStats,
+  ThumbnailOutcome,
+};
 
 const YT_BASE = 'https://www.googleapis.com/youtube/v3';
 
@@ -88,6 +97,12 @@ const REASON_MESSAGES: Record<string, string> = {
   invalid: 'ข้อมูลส่งไม่ถูกต้องตามกฎ YouTube API: ',
   requiredParamMissing: 'YouTube API ต้องการฟิลด์บังคับเพิ่มเติม',
   keyInvalid: 'Google OAuth credential ไม่ถูกต้อง — เช็ก .env.local',
+  videoNotFound:
+    'ไลฟ์นี้ยังไม่มีวิดีโอบน YouTube (ยังไม่เริ่มสตรีม) — ตั้งหน้าปกได้หลังไลฟ์เริ่มแล้ว กดปุ่ม “หน้าปก” อีกครั้งตอนขึ้นสถานะกำลังสด',
+  invalidImage: 'YouTube ปฏิเสธไฟล์ภาพหน้าปก — ลองใหม่อีกครั้ง หรือใช้โลโก้ที่เล็กลง',
+  uploadRateLimitExceeded:
+    'อัปโหลดหน้าปกถี่เกินไป — รอสักครู่แล้วกดปุ่ม “หน้าปก” ใหม่',
+  mediaBodyRequired: 'YouTube ไม่ได้รับไฟล์ภาพในคำขอ — กดปุ่ม “หน้าปก” ลองใหม่อีกครั้ง',
 };
 
 function explain(reason: string, rawMessage: string): string {
@@ -480,4 +495,148 @@ export async function getBroadcastStats(
     startedAt: video?.liveStreamingDetails?.startDateTime ?? null,
     broadcastStatus: status,
   };
+}
+
+// ── Cover thumbnail ──────────────────────────────────────────────────────────
+// liveBroadcasts.setThumb no longer exists in the API (the v3 discovery document
+// lists only insert/transition/insertCuepoint/update/delete/list/bind), so the
+// cover goes through thumbnails.set. A liveBroadcast's id IS its video id, which
+// is what makes this possible without an extra lookup (and its 50-unit quota).
+
+const YT_UPLOAD_BASE = 'https://www.googleapis.com/upload/youtube/v3';
+const UPLOAD_TIMEOUT_MS = 20_000;
+
+/** Reasons that mean "the video is not there yet" — retrying after go-live works. */
+const PENDING_THUMBNAIL_REASONS = new Set([
+  'videoNotFound',
+  'notFound',
+  'liveBroadcastNotFound',
+]);
+
+type ThumbnailUpload = {
+  url: string;
+  headers: Record<string, string>;
+  body: Uint8Array<ArrayBuffer>;
+};
+
+const textEncoder = new TextEncoder();
+
+/**
+ * Builds both accepted shapes for thumbnails.set. Attempt 1 is Google's simple
+ * media upload (what the client libraries send when the request has no metadata
+ * body, which is the case here); attempt 2 is multipart/related and is only used
+ * if Google answers 400 on the first. The protocol choice is not verified against
+ * a live token yet, which is why the fallback exists.
+ *
+ * Pure + exported so the outbound bytes are assertable without credentials.
+ */
+export function buildThumbnailUploads(
+  accessToken: string,
+  videoId: string,
+  image: CoverImage,
+  boundary = `ytstream${Math.random().toString(16).slice(2, 12)}`,
+): [ThumbnailUpload, ThumbnailUpload] {
+  const query = new URLSearchParams({ videoId });
+  return [
+    {
+      url: `${YT_UPLOAD_BASE}/thumbnails/set?${query.toString()}&uploadType=media`,
+      headers: { Authorization: `Bearer ${accessToken}`, 'Content-Type': image.mime },
+      body: image.bytes,
+    },
+    {
+      url: `${YT_UPLOAD_BASE}/thumbnails/set?${query.toString()}&uploadType=multipart`,
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        'Content-Type': `multipart/related; boundary=${boundary}`,
+      },
+      body: encodeMultipartRelated(boundary, image),
+    },
+  ];
+}
+
+function encodeMultipartRelated(
+  boundary: string,
+  image: CoverImage,
+): Uint8Array<ArrayBuffer> {
+  const head = textEncoder.encode(
+    `--${boundary}\r\n` +
+      'Content-Type: application/json; charset=UTF-8\r\n\r\n{}\r\n' +
+      `--${boundary}\r\n` +
+      `Content-Type: ${image.mime}\r\n` +
+      'Content-Transfer-Encoding: binary\r\n\r\n',
+  );
+  const tail = textEncoder.encode(`\r\n--${boundary}--\r\n`);
+  const out = new Uint8Array(head.length + image.bytes.length + tail.length);
+  out.set(head, 0);
+  out.set(image.bytes, head.length);
+  out.set(tail, head.length + image.bytes.length);
+  return out;
+}
+
+type UploadResult = { ok: true } | { ok: false; status: number; error: YouTubeError };
+
+async function attemptUpload(attempt: ThumbnailUpload): Promise<UploadResult> {
+  const res = await fetch(attempt.url, {
+    method: 'POST',
+    headers: attempt.headers,
+    // The Uint8Array itself — never .buffer, which can be a larger pooled slab.
+    body: attempt.body,
+    // Without this, a stalled Google could outlive the Vercel function and the
+    // response (with the stream key inside it) would never reach the phone.
+    signal: AbortSignal.timeout(UPLOAD_TIMEOUT_MS),
+    cache: 'no-store',
+  });
+  if (res.ok) return { ok: true };
+
+  const [reason, message] = parseGoogleError(await safeJson(res));
+  // A platform-level rejection (413, 502) comes back as HTML, which would
+  // otherwise surface the literal string "YouTube API error".
+  const friendly =
+    message === 'YouTube API error' ? `YouTube ตอบกลับผิดพลาด (HTTP ${res.status})` : message;
+  return { ok: false, status: res.status, error: new YouTubeError(res.status, reason, friendly) };
+}
+
+/** Sends the cover to YouTube; throws YouTubeError with a Thai message on failure. */
+async function setBroadcastThumbnail(
+  accessToken: string,
+  target: { videoId: string; image: CoverImage },
+): Promise<void> {
+  const [primary, fallback] = buildThumbnailUploads(accessToken, target.videoId, target.image);
+  const first = await attemptUpload(primary);
+  if (first.ok) return;
+  if (first.status !== 400) throw first.error;
+
+  const second = await attemptUpload(fallback);
+  if (second.ok) return;
+  // The fallback is the attempt we actually believe; attempt 1's 400 is usually
+  // just "this upload type is not accepted here" and would hide the real reason.
+  throw second.error;
+}
+
+/**
+ * Never throws: the cover is an extra step, so a failure must not cost the user
+ * the stream key that was just created (and a 401 here must not reach
+ * withSession's catch, which would clear the session cookie mid-flow).
+ */
+export async function trySetBroadcastThumbnail(
+  accessToken: string,
+  target: { videoId: string; image: CoverImage },
+): Promise<ThumbnailOutcome> {
+  try {
+    await setBroadcastThumbnail(accessToken, target);
+    return { set: true };
+  } catch (error) {
+    if (error instanceof YouTubeError) {
+      if (PENDING_THUMBNAIL_REASONS.has(error.reason)) {
+        return { set: false, pending: true, message: REASON_MESSAGES.videoNotFound };
+      }
+      return { set: false, pending: false, message: error.message };
+    }
+    console.error('[youtube] thumbnails.set unexpected failure', error);
+    return {
+      set: false,
+      pending: false,
+      message: 'ส่งภาพหน้าปกไม่สำเร็จ — ลองอีกครั้งจากปุ่ม “หน้าปก” ในหน้าจัดการ',
+    };
+  }
 }

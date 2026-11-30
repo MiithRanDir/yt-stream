@@ -2,7 +2,16 @@
 
 import { useCallback, useEffect, useState } from "react";
 import { apiFetch, errorMessage } from "@/lib/client-api";
-import type { BroadcastStats, BroadcastSummary, OrphanStream } from "@/lib/types";
+import {
+  EMPTY_COVER_DRAFT,
+  forgetCover,
+  recallCover,
+  rememberCover,
+  type ComposedCover,
+  type CoverDraft,
+} from "@/lib/cover-client";
+import type { BroadcastStats, BroadcastSummary, OrphanStream, ThumbnailOutcome } from "@/lib/types";
+import { CoverPicker } from "./cover-picker";
 import { Badge, CopyField, Modal, Spinner } from "./ui";
 
 type Props = {
@@ -156,6 +165,7 @@ function BroadcastCard({
   const [renameOpen, setRenameOpen] = useState(false);
   const [keyOpen, setKeyOpen] = useState(false);
   const [statsOpen, setStatsOpen] = useState(false);
+  const [coverOpen, setCoverOpen] = useState(false);
   const [keyInfo, setKeyInfo] = useState<{ ingestUrl: string; streamKey: string } | null>(null);
   const [keyLoading, setKeyLoading] = useState(false);
 
@@ -277,6 +287,13 @@ function BroadcastCard({
         </button>
         <button
           type="button"
+          onClick={() => setCoverOpen(true)}
+          className="col-span-2 rounded-xl bg-panel-2 px-3 py-2.5"
+        >
+          🖼 ตั้งหน้าปก (โลโก้ 2 ทีม)
+        </button>
+        <button
+          type="button"
           onClick={() => setStatsOpen(true)}
           className="col-span-2 rounded-xl bg-panel-2 px-3 py-2.5"
         >
@@ -307,6 +324,15 @@ function BroadcastCard({
         broadcastId={item.broadcastId}
         title={item.title}
         onClose={() => setStatsOpen(false)}
+        onError={onError}
+      />
+      {/* remounting resets the picked logos, like the other form modals */}
+      <CoverModal
+        key={coverOpen ? "cover-open" : "cover-closed"}
+        open={coverOpen}
+        broadcastId={item.broadcastId}
+        title={item.title}
+        onClose={() => setCoverOpen(false)}
         onError={onError}
       />
     </article>
@@ -365,6 +391,91 @@ function RenameModal({
       >
         {saving ? <Spinner /> : "บันทึก"}
       </button>
+    </Modal>
+  );
+}
+
+function CoverModal({
+  open,
+  broadcastId,
+  title,
+  onClose,
+  onError,
+}: {
+  open: boolean;
+  broadcastId: string;
+  title: string;
+  onClose: () => void;
+  onError: (message: string) => void;
+}) {
+  // YouTube usually refuses a cover before the stream starts, so a finished
+  // composition is kept for the retry — no re-picking logos on a phone.
+  const remembered = recallCover(broadcastId);
+  const [draft, setDraft] = useState<CoverDraft>(remembered?.draft ?? EMPTY_COVER_DRAFT);
+  const [cover, setCover] = useState<ComposedCover | null>(remembered?.cover ?? null);
+  const [busy, setBusy] = useState(false);
+  const [outcome, setOutcome] = useState<ThumbnailOutcome | null>(null);
+
+  // Every setState here runs after an await, so the modal needs no effect at all.
+  async function apply() {
+    if (!cover || busy) return;
+    setBusy(true);
+    try {
+      const result = await apiFetch<ThumbnailOutcome>(`/api/streams/${broadcastId}/thumbnail`, {
+        method: "POST",
+        body: JSON.stringify({
+          cover: { imageBase64: cover.base64, width: cover.width, height: cover.height },
+        }),
+      });
+      setOutcome(result);
+      if (result.set) {
+        forgetCover(broadcastId);
+        onClose();
+      } else {
+        rememberCover(broadcastId, draft, cover);
+      }
+    } catch (err) {
+      onError(errorMessage(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <Modal open={open} title={`ภาพหน้าปก · ${title}`} onClose={onClose}>
+      <CoverPicker
+        title={title}
+        draft={draft}
+        onDraftChange={setDraft}
+        onCoverChange={setCover}
+        onError={onError}
+      />
+
+      {outcome && !outcome.set && (
+        <div
+          className={`mt-3 rounded-2xl border px-4 py-3 text-xs leading-relaxed ${
+            outcome.pending
+              ? "border-warn/40 bg-warn/10 text-warn"
+              : "border-hot/40 bg-hot/10 text-hot"
+          }`}
+        >
+          {outcome.message}
+        </div>
+      )}
+
+      <button
+        type="button"
+        onClick={apply}
+        disabled={busy || !cover}
+        className="mt-4 flex w-full items-center justify-center gap-2 rounded-2xl bg-hot px-4 py-3.5 text-sm font-bold text-white disabled:opacity-40"
+      >
+        {busy ? <Spinner /> : null}
+        {busy ? "กำลังอัปโหลดหน้าปก…" : "ตั้งเป็นหน้าปกไลฟ์นี้"}
+      </button>
+      <p className="mt-2 text-[11px] text-mut">
+        ใช้ quota YouTube 50 หน่วยต่อครั้ง · ถ้าไลฟ์ยังไม่เริ่ม YouTube อาจยังรับไม่ได้
+        — เริ่มสตรีมแล้วกดใหม่ได้
+      </p>
     </Modal>
   );
 }

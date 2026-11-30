@@ -44,3 +44,30 @@ export type BroadcastStats = {
   startedAt: string | null;
   broadcastStatus: string;
 };
+
+/** 1280x720 cover sent as base64 JPEG inside the JSON body. */
+export type CoverPayload = {
+  imageBase64: string;
+  width: number;
+  height: number;
+};
+
+/**
+ * Result of thumbnails.set. `pending` means YouTube has no video for this
+ * broadcast yet (the stream has not started) — retrying after going live works.
+ */
+export type ThumbnailOutcome =
+  | { set: true }
+  | { set: false; pending: boolean; message: string };
+
+export type CreateStreamResponse = StreamKeyInfo & {
+  /** null when the user did not pick any logo. */
+  thumbnail: ThumbnailOutcome | null;
+};
+
+/** Body of POST /api/streams. */
+export type CreateStreamRequest = {
+  title: string;
+  privacy?: PrivacyStatus;
+  cover?: CoverPayload | null;
+};
