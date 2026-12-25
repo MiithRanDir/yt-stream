@@ -26,7 +26,7 @@ type Props = {
 
 export function CreatePanel({ onGoManage, onError }: Props) {
   const [title, setTitle] = useState("");
-  const [privacy, setPrivacy] = useState<PrivacyStatus>("private");
+  const [privacy, setPrivacy] = useState<PrivacyStatus>("public");
   const [draft, setDraft] = useState<CoverDraft>(EMPTY_COVER_DRAFT);
   const [cover, setCover] = useState<ComposedCover | null>(null);
   const [busy, setBusy] = useState(false);
